@@ -395,26 +395,46 @@ export const emitirTicketVenta = async (req, res) => {
 
     if (compErr) throw compErr;
 
-    // G. Insertar detalles y descontar stock de productos físicos
+    // G. Insertar detalles, descontar stock de productos físicos y detectar stock bajo
     const detallesConId = detallesPreparados.map(d => ({
       ...d,
       comprobante_id: comprobante.id
     }));
     await supabase.from('comprobante_detalles').insert(detallesConId);
 
+    const alertasStockVenta = [];
+
     for (const item of detallesPreparados) {
       if (item.producto_id) {
         const { data: prod } = await supabase
           .from('productos')
-          .select('stock')
+          .select('id, nombre, stock, stock_minimo')
           .eq('id', item.producto_id)
           .single();
 
         if (prod) {
+          const nuevoStock = Math.max(0, Number(prod.stock || 0) - Number(item.cantidad || 0));
+          const minimo = Number(prod.stock_minimo ?? 2);
+
           await supabase
             .from('productos')
-            .update({ stock: Math.max(0, prod.stock - item.cantidad) })
+            .update({ stock: nuevoStock })
             .eq('id', item.producto_id);
+
+          if (nuevoStock <= minimo) {
+            const idxExistente = alertasStockVenta.findIndex(a => a.id === prod.id);
+            const alertaObj = {
+              id: prod.id,
+              nombre: prod.nombre,
+              stock: nuevoStock,
+              stock_minimo: minimo
+            };
+            if (idxExistente >= 0) {
+              alertasStockVenta[idxExistente] = alertaObj;
+            } else {
+              alertasStockVenta.push(alertaObj);
+            }
+          }
         }
       }
     }
@@ -461,6 +481,7 @@ export const emitirTicketVenta = async (req, res) => {
     res.status(201).json({
       ok: true,
       mensaje: 'Ticket emitido correctamente',
+      alertas_stock: alertasStockVenta,
       ticket: {
         id: comprobante.id,
         numero_documento: `${serieObj.serie}-${correlativoFormateado}`,
