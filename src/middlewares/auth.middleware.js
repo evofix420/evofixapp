@@ -18,8 +18,10 @@ export const verificarToken = (req, res, next) => {
 };
 
 export const permitirRoles = (...rolesPermitidos) => {
+  const permitidos = rolesPermitidos.map(r => String(r).toLowerCase());
   return (req, res, next) => {
-    if (!req.user || !rolesPermitidos.includes(req.user.rol)) {
+    const rolUsuario = String(req.user?.rol || '').toLowerCase();
+    if (!req.user || !permitidos.includes(rolUsuario)) {
       return res.status(403).json({
         ok: false,
         mensaje: 'No tienes permisos para realizar esta acción'
