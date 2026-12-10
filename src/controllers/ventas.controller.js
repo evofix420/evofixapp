@@ -793,19 +793,25 @@ export const obtenerEstadisticasDashboard = async (req, res) => {
 
       supabase
         .from('productos')
-        .select('id, nombre, codigo, stock')
+        .select('id, nombre, codigo_barras, sku, stock, stock_minimo')
         .eq('taller_id', tallerId)
-        .lte('stock', 3)
-        .order('stock', { ascending: true })
-        .limit(8)
+        .eq('activo', true)
     ]);
 
     if (ventasRes.error) throw ventasRes.error;
     if (ordenesRes.error) throw ordenesRes.error;
+    if (stockRes.error) throw stockRes.error;
 
     const ventas = ventasRes.data || [];
     const ordenes = ordenesRes.data || [];
-    const productosBajoStock = stockRes.data || [];
+    const productosBajoStock = (stockRes.data || [])
+      .filter(p => Number(p.stock ?? 0) <= Number(p.stock_minimo ?? 2))
+      .sort((a, b) => Number(a.stock ?? 0) - Number(b.stock ?? 0))
+      .slice(0, 8)
+      .map(p => ({
+        ...p,
+        codigo: p.sku || p.codigo_barras || ''
+      }));
 
     let ventasHoyMonto = 0;
     let ventasHoyCantidad = 0;
