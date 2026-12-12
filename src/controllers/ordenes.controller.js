@@ -42,7 +42,6 @@ export const crearOrden = async (req, res) => {
     const recepcionistaId = req.user.id;
 
     const {
-      // Datos del cliente
       tipo_doc_codigo = '1',
       numero_documento,
       nombres,
@@ -51,7 +50,6 @@ export const crearOrden = async (req, res) => {
       razon_social,
       telefono,
       email,
-      // Datos del equipo
       categoria_equipo_id,
       marca_id,
       tecnico_id,
@@ -224,7 +222,13 @@ export const actualizarEstadoOrden = async (req, res) => {
     const { id } = req.params;
     const tallerId = req.user.taller_id;
     const usuarioId = req.user.id;
-    const { estado, diagnostico_tecnico, solucion_aplicada, costo_total, comentario_cliente } = req.body;
+    const {
+      estado,
+      diagnostico_tecnico,
+      solucion_aplicada,
+      costo_total,
+      comentario_cliente
+    } = req.body;
 
     const { data: ordenActual, error: findErr } = await supabase
       .from('ordenes_servicio')
@@ -238,13 +242,17 @@ export const actualizarEstadoOrden = async (req, res) => {
     }
 
     const datosActualizar = {
-      estado: estado || ordenActual.estado,
-      diagnostico_tecnico,
-      solucion_aplicada
+      estado: estado || ordenActual.estado
     };
 
-    if (costo_total !== undefined) {
-      datosActualizar.costo_total = Number(costo_total);
+    if (diagnostico_tecnico !== undefined) {
+      datosActualizar.diagnostico_tecnico = diagnostico_tecnico;
+    }
+    if (solucion_aplicada !== undefined) {
+      datosActualizar.solucion_aplicada = solucion_aplicada;
+    }
+    if (costo_total !== undefined && costo_total !== '') {
+      datosActualizar.costo_total = Math.max(0, Number(costo_total));
     }
     if (estado === 'entregado') {
       datosActualizar.fecha_entrega = new Date().toISOString();
@@ -254,6 +262,7 @@ export const actualizarEstadoOrden = async (req, res) => {
       .from('ordenes_servicio')
       .update(datosActualizar)
       .eq('id', id)
+      .eq('taller_id', tallerId)
       .select()
       .single();
 
@@ -273,12 +282,18 @@ export const actualizarEstadoOrden = async (req, res) => {
       await supabase.from('orden_evidencias').insert(nuevasFotos);
     }
 
+    const comentarioHistorial =
+      comentario_cliente ||
+      solucion_aplicada ||
+      diagnostico_tecnico ||
+      `Estado actualizado a ${ordenActualizada.estado}`;
+
     await supabase.from('orden_historial').insert([{
       orden_id: id,
       usuario_id: usuarioId,
       estado_anterior: ordenActual.estado,
       estado_nuevo: ordenActualizada.estado,
-      comentario_cliente: comentario_cliente || `Estado actualizado a ${ordenActualizada.estado}`
+      comentario_cliente: comentarioHistorial
     }]);
 
     res.json({ ok: true, mensaje: 'Orden actualizada', orden: ordenActualizada });
@@ -301,6 +316,7 @@ export const consultarOrdenPublica = async (req, res) => {
         accesorios_dejados,
         falla_reportada,
         diagnostico_tecnico,
+        solucion_aplicada,
         estado,
         costo_total,
         total_pagado,
@@ -323,5 +339,78 @@ export const consultarOrdenPublica = async (req, res) => {
     res.json({ ok: true, orden });
   } catch (error) {
     res.status(500).json({ ok: false, mensaje: error.message });
+  }
+};
+
+// 5. ELIMINAR ORDEN FINALIZADA O PAGADA (Solo Admin / Super Admin)
+export const eliminarOrden = async (req, res) => {
+  try {
+    const { id } = req.params;
+    const tallerId = req.user.taller_id;
+    const rol = req.user.rol;
+
+    if (rol && !['super_admin', 'admin'].includes(rol)) {
+      return res.status(403).json({
+        ok: false,
+        mensaje: 'Solo el administrador puede eliminar órdenes.'
+      });
+    }
+
+    const { data: orden, error: findErr } = await supabase
+      .from('ordenes_servicio')
+      .select('id, estado, costo_total, total_pagado, codigo_tracking')
+      .eq('id', id)
+      .eq('taller_id', tallerId)
+      .single();
+
+    if (findErr || !orden) {
+      return res.status(404).json({ ok: false, mensaje: 'Orden no encontrada' });
+    }
+
+    const total = Number(orden.costo_total || 0);
+    const pagado = Number(orden.total_pagado || 0);
+    const estaPagada = total > 0 && pagado >= total;
+    const estaFinalizada = ['entregado', 'finalizado', 'cancelado'].includes(
+      String(orden.estado || '').toLowerCase()
+    );
+
+    if (!estaPagada && !estaFinalizada) {
+      return res.status(400).json({
+        ok: false,
+        mensaje: 'Solo se pueden eliminar órdenes que ya estén pagadas o finalizadas.'
+      });
+    }
+
+    // Proteger integridad contable si ya tiene comprobantes de venta asociados
+    const { count: ventasCount } = await supabase
+      .from('ventas')
+      .select('id', { count: 'exact', head: true })
+      .eq('orden_id', id);
+
+    if ((ventasCount || 0) > 0) {
+      return res.status(409).json({
+        ok: false,
+        mensaje: 'La orden tiene tickets/boletas emitidas. Se retiró de la lista activa sin borrar su registro contable.'
+      });
+    }
+
+    await supabase.from('orden_evidencias').delete().eq('orden_id', id);
+    await supabase.from('orden_historial').delete().eq('orden_id', id);
+    await supabase.from('pagos').delete().eq('orden_id', id);
+
+    const { error: delErr } = await supabase
+      .from('ordenes_servicio')
+      .delete()
+      .eq('id', id)
+      .eq('taller_id', tallerId);
+
+    if (delErr) throw delErr;
+
+    res.json({
+      ok: true,
+      mensaje: `Orden ${orden.codigo_tracking} eliminada correctamente`
+    });
+  } catch (error) {
+    res.status(400).json({ ok: false, mensaje: error.message });
   }
 };

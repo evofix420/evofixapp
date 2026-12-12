@@ -3,7 +3,8 @@ import {
   crearOrden,
   listarOrdenes,
   actualizarEstadoOrden,
-  consultarOrdenPublica
+  consultarOrdenPublica,
+  eliminarOrden
 } from '../controllers/ordenes.controller.js';
 import { verificarToken } from '../middlewares/auth.middleware.js';
 import { uploadFotos } from '../middlewares/upload.middleware.js';
@@ -17,5 +18,6 @@ router.get('/publico/:codigo_tracking', consultarOrdenPublica);
 router.post('/', verificarToken, uploadFotos.array('fotos', 5), crearOrden);
 router.get('/', verificarToken, listarOrdenes);
 router.put('/:id/estado', verificarToken, uploadFotos.array('fotos', 5), actualizarEstadoOrden);
+router.delete('/:id', verificarToken, eliminarOrden);
 
 export default router;
