@@ -1,6 +1,12 @@
 import crypto from 'crypto';
 import QRCode from 'qrcode';
 import { supabase } from '../config/supabase.js';
+import {
+  DOCUMENTO_VARIOS,
+  parsePositiveInt,
+  sanitizarTerminoBusqueda,
+  validarYPrepararCliente
+} from '../utils/clientes.validator.js';
 
 // Genera código único corto para tracking QR (Ej: TRK-8A9F2C)
 const generarCodigoTracking = () => {
@@ -14,9 +20,20 @@ const generarCodigoBarras = () => {
   return `${timestamp}${random}`;
 };
 
+// Toma solo la primera URL válida si FRONTEND_URL contiene varias separadas por comas
+const obtenerFrontendUrlBase = () => {
+  const raw = process.env.FRONTEND_URL || '';
+  const primera = raw
+    .split(',')
+    .map((u) => u.trim().replace(/\/+$/, ''))
+    .find(Boolean);
+  return primera || 'http://localhost:4200';
+};
+
 // Helper para subir buffer de imagen a Supabase Storage
 const subirFotoStorage = async (file, tallerId, ordenId) => {
-  const ext = file.originalname.split('.').pop() || 'jpg';
+  const extRaw = file.originalname?.split('.').pop() || 'jpg';
+  const ext = extRaw.replace(/[^a-zA-Z0-9]/g, '').toLowerCase() || 'jpg';
   const fileName = `taller_${tallerId}/orden_${ordenId}/${Date.now()}_${crypto.randomBytes(3).toString('hex')}.${ext}`;
 
   const { error } = await supabase.storage
@@ -38,10 +55,15 @@ const subirFotoStorage = async (file, tallerId, ordenId) => {
 // 1. CREAR ORDEN DE SERVICIO + CLIENTE + FOTOS + QR
 export const crearOrden = async (req, res) => {
   try {
-    const tallerId = req.user.taller_id;
-    const recepcionistaId = req.user.id;
+    const tallerId = req.user?.taller_id;
+    const recepcionistaId = req.user?.id;
+
+    if (!tallerId || !recepcionistaId) {
+      return res.status(401).json({ ok: false, mensaje: 'Sesión inválida' });
+    }
 
     const {
+      cliente_id,
       tipo_doc_codigo = '1',
       numero_documento,
       nombres,
@@ -67,39 +89,86 @@ export const crearOrden = async (req, res) => {
       metodo_pago_adelanto = 'efectivo'
     } = req.body;
 
-    // A. Buscar si el cliente ya existe en este taller; si no, registrarlo
-    let { data: cliente } = await supabase
-      .from('clientes')
-      .select('id')
-      .eq('taller_id', tallerId)
-      .eq('tipo_doc_codigo', tipo_doc_codigo)
-      .eq('numero_documento', numero_documento)
-      .maybeSingle();
+    // A. Resolver cliente: primero por cliente_id (atajo "+ Orden"), sino por documento en el taller
+    let cliente = null;
 
-    if (!cliente) {
-      const { data: nuevoCliente, error: cliErr } = await supabase
+    if (cliente_id !== undefined && cliente_id !== null && String(cliente_id).trim() !== '') {
+      const clienteIdNum = parsePositiveInt(cliente_id);
+      if (!clienteIdNum) {
+        return res.status(400).json({ ok: false, mensaje: 'ID de cliente inválido' });
+      }
+
+      const { data: cliPorId, error: cliIdErr } = await supabase
         .from('clientes')
-        .insert([{
-          taller_id: tallerId,
+        .select('id')
+        .eq('id', clienteIdNum)
+        .eq('taller_id', tallerId)
+        .maybeSingle();
+
+      if (cliIdErr) throw cliIdErr;
+      if (!cliPorId) {
+        return res.status(404).json({ ok: false, mensaje: 'El cliente seleccionado no pertenece a tu taller' });
+      }
+      cliente = cliPorId;
+    } else {
+      const docRaw = String(numero_documento ?? '').trim().replace(/\s+/g, '');
+      const docBusqueda = String(tipo_doc_codigo).trim() === '4'
+        ? docRaw.toUpperCase()
+        : docRaw;
+
+      if (!docBusqueda) {
+        return res.status(400).json({ ok: false, mensaje: 'El número de documento es obligatorio' });
+      }
+
+      const { data: cliExistente, error: cliFindErr } = await supabase
+        .from('clientes')
+        .select('id')
+        .eq('taller_id', tallerId)
+        .eq('numero_documento', docBusqueda)
+        .maybeSingle();
+
+      if (cliFindErr) throw cliFindErr;
+      cliente = cliExistente;
+
+      if (!cliente) {
+        if (docBusqueda === DOCUMENTO_VARIOS) {
+          return res.status(400).json({
+            ok: false,
+            mensaje: 'No existe el registro genérico CLIENTES VARIOS (00000000) en tu taller.'
+          });
+        }
+
+        const { payload: payloadCliente, error: valErr } = validarYPrepararCliente({
           tipo_doc_codigo,
-          numero_documento,
+          numero_documento: docBusqueda,
           nombres,
           apellido_paterno,
           apellido_materno,
           razon_social,
           telefono,
           email
-        }])
-        .select('id')
-        .single();
+        });
 
-      if (cliErr) throw cliErr;
-      cliente = nuevoCliente;
+        if (valErr) {
+          return res.status(400).json({ ok: false, mensaje: valErr });
+        }
+
+        const { data: nuevoCliente, error: cliErr } = await supabase
+          .from('clientes')
+          .insert([{ taller_id: tallerId, ...payloadCliente }])
+          .select('id')
+          .single();
+
+        if (cliErr) throw cliErr;
+        cliente = nuevoCliente;
+      }
     }
 
     // B. Crear la orden de servicio
     const codigoTracking = generarCodigoTracking();
     const codigoBarras = generarCodigoBarras();
+    const costoTotalNum = Math.max(0, Number(costo_total) || 0);
+    const adelantoNum = Math.max(0, Number(adelanto) || 0);
 
     const { data: orden, error: ordErr } = await supabase
       .from('ordenes_servicio')
@@ -119,50 +188,65 @@ export const crearOrden = async (req, res) => {
         patron_desbloqueo: patron_desbloqueo || null,
         accesorios_dejados: observaciones || accesorios_dejados || null,
         falla_reportada,
-        costo_total: Number(costo_total) || 0,
-        total_pagado: Number(adelanto) || 0
+        costo_total: costoTotalNum,
+        total_pagado: adelantoNum
       }])
       .select()
       .single();
 
     if (ordErr) throw ordErr;
 
+    const advertencias = [];
+
     // C. Si dejó adelanto, registrar el pago
-    if (Number(adelanto) > 0) {
-      await supabase.from('pagos').insert([{
+    if (adelantoNum > 0) {
+      const { error: pagoErr } = await supabase.from('pagos').insert([{
         taller_id: tallerId,
         orden_id: orden.id,
         usuario_id: recepcionistaId,
-        monto: Number(adelanto),
+        monto: adelantoNum,
         metodo_pago: metodo_pago_adelanto
       }]);
+      if (pagoErr) {
+        console.error('Error al registrar pago de adelanto:', pagoErr.message);
+        advertencias.push('La orden se creó, pero no se pudo registrar el detalle del adelanto.');
+      }
     }
 
     // D. Subir fotos si se adjuntaron en la petición (multipart/form-data)
     const fotosSubidas = [];
     if (req.files && req.files.length > 0) {
-      for (const file of req.files) {
-        const url = await subirFotoStorage(file, tallerId, orden.id);
-        fotosSubidas.push({
-          orden_id: orden.id,
-          etapa: 'recepcion',
-          foto_url: url,
-          subido_por: recepcionistaId
-        });
+      try {
+        for (const file of req.files) {
+          const url = await subirFotoStorage(file, tallerId, orden.id);
+          fotosSubidas.push({
+            orden_id: orden.id,
+            etapa: 'recepcion',
+            foto_url: url,
+            subido_por: recepcionistaId
+          });
+        }
+        const { error: evErr } = await supabase.from('orden_evidencias').insert(fotosSubidas);
+        if (evErr) throw evErr;
+      } catch (fotoErr) {
+        console.error('Error al guardar evidencias de orden:', fotoErr.message);
+        advertencias.push('La orden se creó, pero hubo un error al guardar una o más fotos.');
       }
-      await supabase.from('orden_evidencias').insert(fotosSubidas);
     }
 
     // E. Registrar historial inicial visible para el cliente
-    await supabase.from('orden_historial').insert([{
+    const { error: histErr } = await supabase.from('orden_historial').insert([{
       orden_id: orden.id,
       usuario_id: recepcionistaId,
       estado_nuevo: 'recibido',
       comentario_cliente: 'Equipo ingresado a taller para revisión.'
     }]);
+    if (histErr) {
+      console.error('Error al registrar historial inicial:', histErr.message);
+    }
 
     // F. Generar URL y QR en Base64 para consulta del cliente
-    const urlConsulta = `${process.env.FRONTEND_URL || 'http://localhost:4200'}/consulta/${codigoTracking}`;
+    const urlConsulta = `${obtenerFrontendUrlBase()}/consulta/${codigoTracking}`;
     const qrBase64 = await QRCode.toDataURL(urlConsulta);
 
     res.status(201).json({
@@ -170,6 +254,7 @@ export const crearOrden = async (req, res) => {
       mensaje: 'Orden de servicio creada correctamente',
       orden,
       fotos: fotosSubidas,
+      ...(advertencias.length > 0 ? { advertencias } : {}),
       qr: {
         codigo_tracking: codigoTracking,
         codigo_barras: codigoBarras,
@@ -185,8 +270,13 @@ export const crearOrden = async (req, res) => {
 // 2. LISTAR ÓRDENES DEL TALLER (Con búsqueda por IMEI, código de barras o tracking)
 export const listarOrdenes = async (req, res) => {
   try {
-    const tallerId = req.user.taller_id;
-    const { buscar, estado } = req.query;
+    const tallerId = req.user?.taller_id;
+    if (!tallerId) {
+      return res.status(401).json({ ok: false, mensaje: 'Sesión inválida' });
+    }
+
+    const estadoFiltro = String(req.query.estado || '').trim().toLowerCase();
+    const buscarLimpio = sanitizarTerminoBusqueda(req.query.buscar);
 
     let query = supabase
       .from('ordenes_servicio')
@@ -199,12 +289,14 @@ export const listarOrdenes = async (req, res) => {
       .eq('taller_id', tallerId)
       .order('fecha_ingreso', { ascending: false });
 
-    if (estado) {
-      query = query.eq('estado', estado);
+    if (estadoFiltro) {
+      query = query.eq('estado', estadoFiltro);
     }
 
-    if (buscar) {
-      query = query.or(`codigo_tracking.ilike.%${buscar}%,codigo_barras.ilike.%${buscar}%,serie_imei.ilike.%${buscar}%,modelo.ilike.%${buscar}%`);
+    if (buscarLimpio) {
+      query = query.or(
+        `codigo_tracking.ilike.%${buscarLimpio}%,codigo_barras.ilike.%${buscarLimpio}%,serie_imei.ilike.%${buscarLimpio}%,modelo.ilike.%${buscarLimpio}%`
+      );
     }
 
     const { data, error } = await query;
@@ -219,9 +311,17 @@ export const listarOrdenes = async (req, res) => {
 // 3. ACTUALIZAR ESTADO TÉCNICO Y AGREGAR FOTOS DE AVANCE
 export const actualizarEstadoOrden = async (req, res) => {
   try {
-    const { id } = req.params;
-    const tallerId = req.user.taller_id;
-    const usuarioId = req.user.id;
+    const id = parsePositiveInt(req.params.id);
+    const tallerId = req.user?.taller_id;
+    const usuarioId = req.user?.id;
+
+    if (!tallerId || !usuarioId) {
+      return res.status(401).json({ ok: false, mensaje: 'Sesión inválida' });
+    }
+    if (!id) {
+      return res.status(400).json({ ok: false, mensaje: 'ID de orden inválido' });
+    }
+
     const {
       estado,
       diagnostico_tecnico,
@@ -235,14 +335,16 @@ export const actualizarEstadoOrden = async (req, res) => {
       .select('estado, costo_total')
       .eq('id', id)
       .eq('taller_id', tallerId)
-      .single();
+      .maybeSingle();
 
-    if (findErr || !ordenActual) {
+    if (findErr) throw findErr;
+    if (!ordenActual) {
       return res.status(404).json({ ok: false, mensaje: 'Orden no encontrada' });
     }
 
+    const estadoNormalizado = estado ? String(estado).trim().toLowerCase() : '';
     const datosActualizar = {
-      estado: estado || ordenActual.estado
+      estado: estadoNormalizado || ordenActual.estado
     };
 
     if (diagnostico_tecnico !== undefined) {
@@ -251,10 +353,10 @@ export const actualizarEstadoOrden = async (req, res) => {
     if (solucion_aplicada !== undefined) {
       datosActualizar.solucion_aplicada = solucion_aplicada;
     }
-    if (costo_total !== undefined && costo_total !== '') {
+    if (costo_total !== undefined && costo_total !== '' && !Number.isNaN(Number(costo_total))) {
       datosActualizar.costo_total = Math.max(0, Number(costo_total));
     }
-    if (estado === 'entregado') {
+    if (estadoNormalizado === 'entregado' || estadoNormalizado === 'entregada') {
       datosActualizar.fecha_entrega = new Date().toISOString();
     }
 
@@ -274,12 +376,13 @@ export const actualizarEstadoOrden = async (req, res) => {
         const url = await subirFotoStorage(file, tallerId, id);
         nuevasFotos.push({
           orden_id: id,
-          etapa: estado === 'entregado' ? 'entrega' : 'reparacion',
+          etapa: estadoNormalizado === 'entregado' || estadoNormalizado === 'entregada' ? 'entrega' : 'reparacion',
           foto_url: url,
           subido_por: usuarioId
         });
       }
-      await supabase.from('orden_evidencias').insert(nuevasFotos);
+      const { error: evErr } = await supabase.from('orden_evidencias').insert(nuevasFotos);
+      if (evErr) throw evErr;
     }
 
     const comentarioHistorial =
@@ -288,13 +391,16 @@ export const actualizarEstadoOrden = async (req, res) => {
       diagnostico_tecnico ||
       `Estado actualizado a ${ordenActualizada.estado}`;
 
-    await supabase.from('orden_historial').insert([{
+    const { error: histErr } = await supabase.from('orden_historial').insert([{
       orden_id: id,
       usuario_id: usuarioId,
       estado_anterior: ordenActual.estado,
       estado_nuevo: ordenActualizada.estado,
       comentario_cliente: comentarioHistorial
     }]);
+    if (histErr) {
+      console.error('Error al registrar historial de cambio:', histErr.message);
+    }
 
     res.json({ ok: true, mensaje: 'Orden actualizada', orden: ordenActualizada });
   } catch (error) {
@@ -305,7 +411,10 @@ export const actualizarEstadoOrden = async (req, res) => {
 // 4. CONSULTA PÚBLICA POR QR PARA EL CLIENTE (Sin token JWT)
 export const consultarOrdenPublica = async (req, res) => {
   try {
-    const { codigo_tracking } = req.params;
+    const tracking = String(req.params.codigo_tracking || '').trim().toUpperCase();
+    if (!tracking) {
+      return res.status(400).json({ ok: false, mensaje: 'Código de seguimiento inválido' });
+    }
 
     const { data: orden, error } = await supabase
       .from('ordenes_servicio')
@@ -329,10 +438,11 @@ export const consultarOrdenPublica = async (req, res) => {
         orden_evidencias ( etapa, foto_url, observacion, creado_en ),
         orden_historial ( estado_nuevo, comentario_cliente, creado_en )
       `)
-      .eq('codigo_tracking', codigo_tracking.toUpperCase())
-      .single();
+      .eq('codigo_tracking', tracking)
+      .maybeSingle();
 
-    if (error || !orden) {
+    if (error) throw error;
+    if (!orden) {
       return res.status(404).json({ ok: false, mensaje: 'Código de seguimiento no válido' });
     }
 
@@ -345,9 +455,16 @@ export const consultarOrdenPublica = async (req, res) => {
 // 5. ELIMINAR ORDEN FINALIZADA O PAGADA (Solo Admin / Super Admin)
 export const eliminarOrden = async (req, res) => {
   try {
-    const { id } = req.params;
-    const tallerId = req.user.taller_id;
-    const rol = req.user.rol;
+    const id = parsePositiveInt(req.params.id);
+    const tallerId = req.user?.taller_id;
+    const rol = req.user?.rol;
+
+    if (!tallerId) {
+      return res.status(401).json({ ok: false, mensaje: 'Sesión inválida' });
+    }
+    if (!id) {
+      return res.status(400).json({ ok: false, mensaje: 'ID de orden inválido' });
+    }
 
     if (rol && !['super_admin', 'admin'].includes(rol)) {
       return res.status(403).json({
@@ -361,17 +478,18 @@ export const eliminarOrden = async (req, res) => {
       .select('id, estado, costo_total, total_pagado, codigo_tracking')
       .eq('id', id)
       .eq('taller_id', tallerId)
-      .single();
+      .maybeSingle();
 
-    if (findErr || !orden) {
+    if (findErr) throw findErr;
+    if (!orden) {
       return res.status(404).json({ ok: false, mensaje: 'Orden no encontrada' });
     }
 
     const total = Number(orden.costo_total || 0);
     const pagado = Number(orden.total_pagado || 0);
     const estaPagada = total > 0 && pagado >= total;
-    const estaFinalizada = ['entregado', 'finalizado', 'cancelado'].includes(
-      String(orden.estado || '').toLowerCase()
+    const estaFinalizada = ['entregado', 'entregada', 'finalizado', 'finalizada', 'cancelado', 'cancelada'].includes(
+      String(orden.estado || '').trim().toLowerCase()
     );
 
     if (!estaPagada && !estaFinalizada) {
@@ -381,22 +499,34 @@ export const eliminarOrden = async (req, res) => {
       });
     }
 
-    // Proteger integridad contable si ya tiene comprobantes de venta asociados
-    const { count: ventasCount } = await supabase
-      .from('ventas')
+    // Proteger integridad contable si ya tiene comprobantes emitidos
+    const { count: ventasCount, error: ventasCountErr } = await supabase
+      .from('comprobantes_venta')
       .select('id', { count: 'exact', head: true })
+      .eq('taller_id', tallerId)
       .eq('orden_id', id);
+
+    if (ventasCountErr) throw ventasCountErr;
 
     if ((ventasCount || 0) > 0) {
       return res.status(409).json({
         ok: false,
-        mensaje: 'La orden tiene tickets/boletas emitidas. Se retiró de la lista activa sin borrar su registro contable.'
+        mensaje: 'La orden tiene comprobantes emitidos y no puede eliminarse para conservar el registro contable.'
       });
     }
 
-    await supabase.from('orden_evidencias').delete().eq('orden_id', id);
-    await supabase.from('orden_historial').delete().eq('orden_id', id);
-    await supabase.from('pagos').delete().eq('orden_id', id);
+    const { error: evErr } = await supabase.from('orden_evidencias').delete().eq('orden_id', id);
+    if (evErr) throw evErr;
+
+    const { error: histErr } = await supabase.from('orden_historial').delete().eq('orden_id', id);
+    if (histErr) throw histErr;
+
+    const { error: pagErr } = await supabase
+      .from('pagos')
+      .delete()
+      .eq('taller_id', tallerId)
+      .eq('orden_id', id);
+    if (pagErr) throw pagErr;
 
     const { error: delErr } = await supabase
       .from('ordenes_servicio')
