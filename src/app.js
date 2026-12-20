@@ -13,18 +13,41 @@ dotenv.config();
 
 const app = express();
 
-const origenesPermitidos = [
+const limpiarOrigen = (url = '') => url.trim().replace(/\/+$/, '');
+
+// Soporta una o varias URLs en FRONTEND_URL separadas por comas
+const origenesEnv = (process.env.FRONTEND_URL || '')
+  .split(',')
+  .map(limpiarOrigen)
+  .filter(Boolean);
+
+const origenesPermitidos = new Set([
   'http://localhost:4200',
-  process.env.FRONTEND_URL
-].filter(Boolean);
+  'https://evofixapp-ui.vercel.app',
+  ...origenesEnv
+]);
+
+// Previews de Vercel de tus despliegues de evofixapp (scope evofix)
+const regexPreviewVercel = /^https:\/\/evofixapp-[a-z0-9-]+-evofix\.vercel\.app$/;
 
 app.use(cors({
   origin: (origin, callback) => {
-    if (!origin || !process.env.FRONTEND_URL || origenesPermitidos.includes(origin)) {
+    // Permite herramientas sin Origin (Postman, curl, app móvil)
+    if (!origin) {
       return callback(null, true);
     }
-    return callback(new Error('Origen no permitido por CORS'));
+
+    const origenLimpio = limpiarOrigen(origin);
+
+    if (origenesPermitidos.has(origenLimpio) || regexPreviewVercel.test(origenLimpio)) {
+      return callback(null, true);
+    }
+
+    // Evita lanzar Error (que Express convierte en 500 HTML en OPTIONS)
+    return callback(null, false);
   },
+  methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
+  allowedHeaders: ['Content-Type', 'Authorization'],
   credentials: true
 }));
 
@@ -42,6 +65,16 @@ app.use('/api/ventas', ventasRoutes);
 app.use('/api/consultas', consultasRoutes);
 app.use('/api/clientes', clientesRoutes);
 app.use('/api/taller', tallerRoutes);
+
+// Manejador global de errores en JSON (evita respuestas HTML por defecto)
+app.use((err, req, res, next) => {
+  console.error('Error no controlado:', err);
+  const status = err.status || err.statusCode || 500;
+  res.status(status).json({
+    ok: false,
+    mensaje: status >= 500 ? 'Error interno del servidor' : (err.message || 'Error en la solicitud')
+  });
+});
 
 const PORT = process.env.PORT || 3000;
 app.listen(PORT, '0.0.0.0', () => {
