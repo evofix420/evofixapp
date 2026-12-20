@@ -12,18 +12,8 @@ import {
 
 const LIMITE_HISTORIAL = 200;
 const ESTADOS_VENTA_ANULADA = new Set(['anulado', 'anulada', 'rechazado', 'baja']);
-const ESTADOS_ORDEN_CANCELADA = new Set(['cancelado', 'cancelada', 'anulado', 'anulada' 'no_reparado']);
-const ESTADOS_ORDEN_CERRADA = new Set([
-  'entregado',
-  'entregada',
-  'finalizado',
-  'finalizada',
-  'cancelado',
-  'cancelada',
-  'anulado',
-  'anulada',
-  'no_reparado'
-]);
+const ESTADOS_ORDEN_CANCELADA = new Set(['cancelado', 'cancelada', 'anulado', 'anulada', 'no_reparado']);
+const ESTADOS_ORDEN_CERRADA = new Set(['entregado', 'entregada', 'finalizado', 'finalizada', 'cancelado', 'cancelada', 'anulado', 'anulada', 'no_reparado']);
 
 function obtenerTallerId(req) {
   return req.user?.taller_id || null;
