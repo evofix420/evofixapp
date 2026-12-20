@@ -248,7 +248,7 @@ export const actualizarProducto = async (req, res) => {
     if (error) throw error;
 
     res.json({ ok: true, mensaje: 'Producto actualizado', producto: data });
-  } catch (error) {
+  } catch (error) { 
     res.status(400).json({ ok: false, mensaje: error.message });
   }
 };
