@@ -53,7 +53,7 @@ export const actualizarMiTaller = async (req, res) => {
       return res.status(403).json({ ok: false, mensaje: 'Solo el administrador puede modificar el taller' });
     }
 
-    const { nombre_comercial, ruc, direccion, telefono, logo_url } = req.body;
+    const { nombre_comercial, ruc, direccion, telefono, logo_url } = req.body || {};
     const nombreLimpio = String(nombre_comercial ?? '').trim();
 
     if (!nombreLimpio) {
@@ -163,7 +163,7 @@ export const crearUsuarioEquipo = async (req, res) => {
       email,
       password,
       rol = 'tecnico'
-    } = req.body;
+    } = req.body || {};
 
     const rolLimpio = String(rol || '').toLowerCase().trim();
     if (!['tecnico', 'cajero'].includes(rolLimpio)) {
@@ -181,7 +181,6 @@ export const crearUsuarioEquipo = async (req, res) => {
       });
     }
 
-    // Buscar rol_id en tabla roles
     const { data: rolData, error: rolErr } = await supabase
       .from('roles')
       .select('id, nombre')
@@ -245,10 +244,33 @@ export const actualizarUsuarioEquipo = async (req, res) => {
     }
 
     if (Number(id) === Number(user.id)) {
-      return res.status(400).json({ ok: false, mensaje: 'No puedes desactivar tu propia cuenta' });
+      return res.status(400).json({
+        ok: false,
+        mensaje: 'No puedes modificar tu propia cuenta aquí; usa "Cambiar contraseña" para tu clave'
+      });
     }
 
-    const { activo, rol, nueva_password } = req.body;
+    // Verificar que el usuario pertenezca al mismo taller y respetar jerarquía de roles
+    const { data: usuarioObjetivo, error: findErr } = await supabase
+      .from('usuarios')
+      .select('id, taller_id, roles ( nombre )')
+      .eq('id', id)
+      .eq('taller_id', user.taller_id)
+      .single();
+
+    if (findErr || !usuarioObjetivo) {
+      return res.status(404).json({ ok: false, mensaje: 'Usuario no encontrado en tu taller' });
+    }
+
+    const rolObjetivo = String(usuarioObjetivo.roles?.nombre || '').toLowerCase();
+    if (['admin', 'super_admin'].includes(rolObjetivo) && !esSuperAdmin(user.rol)) {
+      return res.status(403).json({
+        ok: false,
+        mensaje: 'No tienes permisos para modificar la cuenta de otro administrador'
+      });
+    }
+
+    const { activo, rol, nueva_password } = req.body || {};
     const updates = {};
 
     if (activo !== undefined) {
@@ -260,18 +282,32 @@ export const actualizarUsuarioEquipo = async (req, res) => {
       if (!['tecnico', 'cajero'].includes(rolLimpio)) {
         return res.status(400).json({ ok: false, mensaje: 'Rol inválido' });
       }
-      const { data: rolData } = await supabase
+      const { data: rolData, error: rolErr } = await supabase
         .from('roles')
         .select('id')
         .ilike('nombre', rolLimpio)
         .single();
 
-      if (rolData) updates.rol_id = rolData.id;
+      if (rolErr || !rolData) {
+        return res.status(400).json({ ok: false, mensaje: `El rol "${rolLimpio}" no existe` });
+      }
+      updates.rol_id = rolData.id;
     }
 
-    if (nueva_password && String(nueva_password).trim().length >= 6) {
+    if (nueva_password !== undefined && nueva_password !== null && String(nueva_password) !== '') {
+      const passLimpia = String(nueva_password).trim();
+      if (passLimpia.length < 6) {
+        return res.status(400).json({
+          ok: false,
+          mensaje: 'La nueva contraseña debe tener al menos 6 caracteres'
+        });
+      }
       const salt = await bcrypt.genSalt(10);
-      updates.password_hash = await bcrypt.hash(String(nueva_password).trim(), salt);
+      updates.password_hash = await bcrypt.hash(passLimpia, salt);
+    }
+
+    if (Object.keys(updates).length === 0) {
+      return res.status(400).json({ ok: false, mensaje: 'No se enviaron cambios válidos para actualizar' });
     }
 
     const { data, error } = await supabase
@@ -286,7 +322,9 @@ export const actualizarUsuarioEquipo = async (req, res) => {
 
     res.json({
       ok: true,
-      mensaje: 'Usuario actualizado correctamente',
+      mensaje: updates.password_hash
+        ? 'Contraseña y datos del usuario actualizados correctamente'
+        : 'Usuario actualizado correctamente',
       usuario: data
     });
   } catch (error) {
@@ -382,7 +420,7 @@ export const crearTallerSuperAdmin = async (req, res) => {
       admin_dni = '00000000',
       admin_email,
       admin_password
-    } = req.body;
+    } = req.body || {};
 
     if (!String(nombre_comercial || '').trim() || !String(admin_nombres || '').trim() || !String(admin_email || '').trim() || String(admin_password || '').trim().length < 6) {
       return res.status(400).json({
@@ -391,7 +429,6 @@ export const crearTallerSuperAdmin = async (req, res) => {
       });
     }
 
-    // 1. Obtener ID rol admin
     const { data: rolAdmin, error: rolErr } = await supabase
       .from('roles')
       .select('id')
@@ -400,7 +437,6 @@ export const crearTallerSuperAdmin = async (req, res) => {
 
     if (rolErr || !rolAdmin) throw new Error('No se encontró el rol admin en la tabla roles');
 
-    // 2. Crear Taller
     const { data: nuevoTaller, error: tallerErr } = await supabase
       .from('talleres')
       .insert([{
@@ -421,14 +457,12 @@ export const crearTallerSuperAdmin = async (req, res) => {
       throw tallerErr;
     }
 
-    // 3. Inicializar series base (NV01, B001, F001)
     await supabase.from('series_comprobantes').insert([
       { taller_id: nuevoTaller.id, tipo_comprobante: '00', serie: 'NV01', correlativo_actual: 0, activo: true },
       { taller_id: nuevoTaller.id, tipo_comprobante: '03', serie: 'B001', correlativo_actual: 0, activo: true },
       { taller_id: nuevoTaller.id, tipo_comprobante: '01', serie: 'F001', correlativo_actual: 0, activo: true }
     ]);
 
-    // 4. Crear usuario Admin del taller
     const salt = await bcrypt.genSalt(10);
     const password_hash = await bcrypt.hash(String(admin_password).trim(), salt);
 
@@ -448,7 +482,6 @@ export const crearTallerSuperAdmin = async (req, res) => {
       }]);
 
     if (userErr) {
-      // Revertir taller si el correo ya existía
       await supabase.from('talleres').delete().eq('id', nuevoTaller.id);
       if (userErr.code === '23505') {
         return res.status(400).json({ ok: false, mensaje: 'El correo del administrador ya está registrado' });
@@ -474,24 +507,49 @@ export const actualizarTallerSuperAdmin = async (req, res) => {
     }
 
     const { id } = req.params;
-    const { activo, nueva_password_admin, admin_id } = req.body;
+    const { activo, nueva_password_admin, admin_id } = req.body || {};
+    const tienePass =
+      nueva_password_admin !== undefined &&
+      nueva_password_admin !== null &&
+      String(nueva_password_admin) !== '';
+
+    if (activo === undefined && !tienePass) {
+      return res.status(400).json({ ok: false, mensaje: 'No se enviaron cambios para actualizar' });
+    }
 
     if (Number(id) === Number(user.taller_id) && activo === false) {
       return res.status(400).json({ ok: false, mensaje: 'No puedes suspender tu propio taller principal' });
     }
 
-    if (activo !== undefined) {
-      const { error } = await supabase
-        .from('talleres')
-        .update({ activo: Boolean(activo) })
-        .eq('id', id);
+    // Validar contraseña y existencia del administrador antes de aplicar cambios
+    if (tienePass) {
+      const passLimpia = String(nueva_password_admin).trim();
+      if (passLimpia.length < 6) {
+        return res.status(400).json({
+          ok: false,
+          mensaje: 'La nueva contraseña del administrador debe tener al menos 6 caracteres'
+        });
+      }
+      if (!admin_id) {
+        return res.status(400).json({
+          ok: false,
+          mensaje: 'Falta el ID del administrador para cambiar su contraseña'
+        });
+      }
 
-      if (error) throw error;
-    }
+      const { data: adminObjetivo, error: adminErr } = await supabase
+        .from('usuarios')
+        .select('id')
+        .eq('id', admin_id)
+        .eq('taller_id', id)
+        .single();
 
-    if (nueva_password_admin && String(nueva_password_admin).trim().length >= 6 && admin_id) {
+      if (adminErr || !adminObjetivo) {
+        return res.status(404).json({ ok: false, mensaje: 'Administrador no encontrado en ese taller' });
+      }
+
       const salt = await bcrypt.genSalt(10);
-      const password_hash = await bcrypt.hash(String(nueva_password_admin).trim(), salt);
+      const password_hash = await bcrypt.hash(passLimpia, salt);
 
       const { error: passErr } = await supabase
         .from('usuarios')
@@ -502,7 +560,25 @@ export const actualizarTallerSuperAdmin = async (req, res) => {
       if (passErr) throw passErr;
     }
 
-    res.json({ ok: true, mensaje: 'Taller actualizado correctamente' });
+    if (activo !== undefined) {
+      const { data: tallerAct, error } = await supabase
+        .from('talleres')
+        .update({ activo: Boolean(activo) })
+        .eq('id', id)
+        .select('id')
+        .single();
+
+      if (error || !tallerAct) {
+        return res.status(404).json({ ok: false, mensaje: 'Taller no encontrado' });
+      }
+    }
+
+    res.json({
+      ok: true,
+      mensaje: tienePass
+        ? 'Contraseña del administrador y estado del taller actualizados'
+        : 'Taller actualizado correctamente'
+    });
   } catch (error) {
     res.status(400).json({ ok: false, mensaje: error.message || 'Error al actualizar taller' });
   }

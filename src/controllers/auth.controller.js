@@ -152,3 +152,96 @@ export const login = async (req, res) => {
 export const perfil = async (req, res) => {
   res.json({ ok: true, usuario: req.user });
 };
+
+// Cambiar contraseña del usuario autenticado
+export const cambiarPassword = async (req, res) => {
+  try {
+    const { password_actual, password_nueva, confirmar_password } = req.body || {};
+
+    if (!password_actual || !password_nueva) {
+      return res.status(400).json({
+        ok: false,
+        mensaje: 'Debes ingresar tu contraseña actual y la nueva contraseña'
+      });
+    }
+
+    if (typeof password_actual !== 'string' || typeof password_nueva !== 'string') {
+      return res.status(400).json({
+        ok: false,
+        mensaje: 'Formato de contraseña inválido'
+      });
+    }
+
+    if (password_nueva.trim().length < 6) {
+      return res.status(400).json({
+        ok: false,
+        mensaje: 'La nueva contraseña debe tener al menos 6 caracteres'
+      });
+    }
+
+    if (confirmar_password !== undefined && password_nueva !== confirmar_password) {
+      return res.status(400).json({
+        ok: false,
+        mensaje: 'La confirmación no coincide con la nueva contraseña'
+      });
+    }
+
+    if (password_actual === password_nueva) {
+      return res.status(400).json({
+        ok: false,
+        mensaje: 'La nueva contraseña debe ser diferente a la actual'
+      });
+    }
+
+    const { data: usuario, error: findError } = await supabase
+      .from('usuarios')
+      .select('id, password_hash, activo')
+      .eq('id', req.user.id)
+      .single();
+
+    if (findError || !usuario) {
+      return res.status(404).json({
+        ok: false,
+        mensaje: 'Usuario no encontrado'
+      });
+    }
+
+    if (!usuario.activo) {
+      return res.status(403).json({
+        ok: false,
+        mensaje: 'Usuario suspendido'
+      });
+    }
+
+    const passwordValido = await bcrypt.compare(password_actual, usuario.password_hash);
+    if (!passwordValido) {
+      return res.status(400).json({
+        ok: false,
+        mensaje: 'La contraseña actual es incorrecta'
+      });
+    }
+
+    const salt = await bcrypt.genSalt(10);
+    const password_hash = await bcrypt.hash(password_nueva, salt);
+
+    const { error: updateError } = await supabase
+      .from('usuarios')
+      .update({ password_hash })
+      .eq('id', req.user.id);
+
+    if (updateError) {
+      throw updateError;
+    }
+
+    res.json({
+      ok: true,
+      mensaje: 'Contraseña actualizada correctamente'
+    });
+  } catch (error) {
+    res.status(500).json({
+      ok: false,
+      mensaje: 'Error interno al cambiar la contraseña',
+      detalle: error.message
+    });
+  }
+};
